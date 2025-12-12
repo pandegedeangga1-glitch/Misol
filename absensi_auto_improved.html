@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Absensi — Ambil Lokasi Otomatis (Improved)</title>
+<style>
+  :root{color-scheme: light dark}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:0;background:#f6f7fb;color:#111}
+  .wrap{max-width:760px;margin:36px auto;padding:22px;background:#fff;border-radius:12px;box-shadow:0 8px 30px rgba(10,20,40,0.06)}
+  h1{margin:0 0 6px;font-size:1.2rem}
+  .muted{color:#444;margin-bottom:10px}
+  label{font-weight:600;margin-top:10px;display:block}
+  input[type=text]{width:100%;padding:10px;border-radius:8px;border:1px solid #ddd;margin-top:6px}
+  .controls{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+  button{appearance:none;padding:10px 14px;border-radius:8px;border:0;background:#1967d2;color:#fff;font-weight:600;cursor:pointer}
+  button.secondary{background:#5b6b80}
+  .status{margin-top:12px;padding:12px;border-radius:8px;background:#f0f4ff;border:1px solid #e2e8ff;color:#0b3b8c}
+  footer{margin-top:14px;font-size:0.9rem;color:#555}
+  pre.explain{background:#fafafa;border:1px dashed #eee;padding:10px;border-radius:8px;overflow:auto}
+</style>
+</head>
+<body>
+  <main class="wrap" role="main">
+    <h1>Absensi — Ambil Lokasi Otomatis (Improved)</h1>
+    <p class="muted">Halaman ini mengumpulkan beberapa pembacaan lokasi, memilih data terbaik (berdasarkan <em>accuracy</em>), lalu mengarahkan ke Google Form dengan koordinat yang lebih andal.</p>
+
+    <label for="formUrl">URL Google Form (viewform):</label>
+    <input id="formUrl" type="text" placeholder="https://docs.google.com/forms/d/e/FORM_ID/viewform?usp=sf_link" />
+
+    <label for="entryId">Entry ID field koordinat (contoh: entry.1234567890):</label>
+    <input id="entryId" type="text" placeholder="entry.1234567890" />
+
+    <div class="controls">
+      <button id="start">Mulai Sekarang (ambil lokasi otomatis)</button>
+      <button id="openManual" class="secondary" style="display:none">Buka Form Manual</button>
+      <button id="help" class="secondary">Cara dapatkan entry ID</button>
+    </div>
+
+    <div class="status" id="status">Status: siap</div>
+
+    <h3 style="margin-top:14px">Petunjuk singkat</h3>
+    <pre class="explain">1) Pastikan buka halaman ini via HTTPS (GitHub Pages, Netlify, Vercel, dsb.).
+2) Gunakan smartphone (GPS lebih akurat dibandingkan laptop).
+3) Jika memungkinkan, lakukan di area terbuka / dekat jendela.
+4) Matikan "Battery saver" / aktifkan lokasi akurat pada HP (Android: Mode Lokasi -> High accuracy).
+5) Tekan "Mulai Sekarang" lalu izinkan akses lokasi.</pre>
+
+    <footer>Jika koordinat masih meleset >50 m, coba ulang di lokasi yang lebih terbuka atau gunakan opsi submit langsung ke Sheets (tanpa Form).</footer>
+  </main>
+
+<script>
+// PARAMETERS: tidak perlu ubah di sini, kecuali mau hardcode
+const MAX_SAMPLES = 6;        // jumlah bacaan yang dikumpulkan
+const MAX_TIME_MS = 20000;    // batas waktu kumpulkan (ms)
+const ACCEPTABLE_ACC = 30;    // jika ada sampel accuracy <= ACCEPTABLE_ACC, kita bisa selesai lebih cepat
+
+// Helper: build prefilled URL
+function buildUrl(base, entry, coord){
+  if(!base) return '#';
+  const sep = base.includes('?') ? '&' : '?';
+  const val = coord ? encodeURIComponent(coord) : '';
+  return base + sep + entry + '=' + val;
+}
+
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const openManual = document.getElementById('openManual');
+const help = document.getElementById('help');
+const formUrlEl = document.getElementById('formUrl');
+const entryEl = document.getElementById('entryId');
+
+function setStatus(t){ statusEl.textContent = 'Status: ' + t; }
+
+help.addEventListener('click', ()=>{
+  alert('Langkah cepat:\n1. Buka Google Form → Klik titik tiga (⋮) → Pilih "Get pre-filled link".\n2. Isi sembarang (contoh: "X") di field koordinat lalu klik "Get link".\n3. Di link yang tampil, cari parameter seperti "entry.1234567890=" — itu entry ID. Salin dan masukkan di field "Entry ID".\n\nJika mau, kirimkan link prefilled ke saya, saya bantu cari entry ID.');
+});
+
+function captureAndRedirect(){
+  const base = formUrlEl.value.trim();
+  const entry = entryEl.value.trim();
+  if(!base || !entry){ alert('Isi URL Form dan Entry ID terlebih dahulu.'); return; }
+  if(!navigator.geolocation){ setStatus('Browser tidak mendukung geolocation.'); return; }
+
+  setStatus('Memulai pengambilan lokasi — tunggu beberapa detik (pastikan di luar ruangan atau dekat jendela)...');
+  const samples = [];
+  let startedAt = Date.now();
+  let watchId = null;
+  let finished = false;
+
+  function finishAndRedirect(){
+    if(finished) return;
+    finished = true;
+    if(watchId !== null) navigator.geolocation.clearWatch(watchId);
+    if(samples.length === 0){
+      setStatus('Gagal mendapatkan sampel lokasi. Tampilkan tombol manual.');
+      openManual.style.display = 'inline-block';
+      openManual.onclick = ()=> window.open(buildUrl(base, entry, ''), '_blank');
+      startBtn.disabled = false;
+      startBtn.textContent = 'Mulai Sekarang (ambil lokasi otomatis)';
+      return;
+    }
+
+    // pilih subset terbaik berdasarkan accuracy
+    samples.sort((a,b)=> a.accuracy - b.accuracy);
+    const take = Math.max(1, Math.min(3, samples.length));
+    const best = samples.slice(0, take);
+
+    // hitung median lat & lon
+    const latArr = best.map(s=>s.lat).sort((a,b)=>a-b);
+    const lonArr = best.map(s=>s.lon).sort((a,b)=>a-b);
+    const median = arr => {
+      const m = Math.floor(arr.length/2);
+      if(arr.length % 2 === 1) return arr[m];
+      return (arr[m-1]+arr[m])/2;
+    };
+    const latMed = median(latArr);
+    const lonMed = median(lonArr);
+
+    const coord = latMed.toFixed(6) + ',' + lonMed.toFixed(6);
+    setStatus('Lokasi siap (median dari ' + best.length + ' sampel, akurasi terbaik ' + Math.round(best[0].accuracy) + ' m). Mengarahkan ke form ...');
+    setTimeout(()=> { window.location.href = buildUrl(base, entry, coord); }, 800);
+  }
+
+  function onPos(pos){
+    const lat = pos.coords.latitude;
+    const lon = pos.coords.longitude;
+    const acc = pos.coords.accuracy || 9999;
+    samples.push({lat,lon,accuracy:acc,t:Date.now()});
+    setStatus('Sampel ke-' + samples.length + ' — akurasi: ' + Math.round(acc) + ' m');
+    // jika ada sampel cukup akurat dan sudah minimal 2 sampel, finish cepat
+    if(acc <= ACCEPTABLE_ACC && samples.length >= 2){
+      return finishAndRedirect();
+    }
+    if(samples.length >= MAX_SAMPLES){
+      return finishAndRedirect();
+    }
+    if(Date.now() - startedAt > MAX_TIME_MS){
+      return finishAndRedirect();
+    }
+  }
+
+  function onErr(err){
+    console.warn('geolocation error', err);
+    setStatus('Gagal ambil lokasi: ' + (err.message || err.code) + '. Tampilkan tombol manual.');
+    openManual.style.display = 'inline-block';
+    openManual.onclick = ()=> window.open(buildUrl(base, entry, ''), '_blank');
+    startBtn.disabled = false;
+    startBtn.textContent = 'Mulai Sekarang (ambil lokasi otomatis)';
+    if(watchId !== null) navigator.geolocation.clearWatch(watchId);
+  }
+
+  // mulai watchPosition
+  watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy:true, maximumAge:0, timeout:10000 });
+
+  // safety timeout
+  setTimeout(()=>{ if(!finished){ finishAndRedirect(); } }, MAX_TIME_MS + 500);
+}
+
+startBtn.addEventListener('click', ()=>{
+  startBtn.disabled = true;
+  startBtn.textContent = 'Meminta lokasi...';
+  openManual.style.display = 'none';
+  captureAndRedirect();
+});
+
+// allow Enter to start
+[formUrlEl, entryEl].forEach(el => el.addEventListener('keydown', (e)=>{ if(e.key === 'Enter') startBtn.click(); }));
+</script>
+</body>
+</html>
